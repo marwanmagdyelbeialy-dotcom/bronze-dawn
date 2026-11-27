@@ -126,6 +126,8 @@ h2{font-family:var(--display);font-weight:400;font-size:26px;margin:0;color:var(
 .dot{width:12px;height:12px;border-radius:50%;flex:none;box-shadow:0 0 0 2px rgba(0,0,0,.35)}
 .sbtn{height:34px;border-radius:9px;padding:0 12px;border:1px solid var(--line);background:var(--panel-2);font-weight:600;font-size:13px}
 .sbtn.pri{background:var(--bronze);color:#1b150c;border-color:var(--bronze-hi)}
+.code{font-family:var(--display);font-size:30px;letter-spacing:.18em;color:var(--bronze-hi);font-variant-numeric:tabular-nums}
+.codein{flex:1;min-width:0;height:44px;border-radius:10px;border:1px solid var(--line);background:rgba(0,0,0,.35);color:var(--parch);font:inherit;font-size:18px;letter-spacing:.2em;text-transform:uppercase;padding:0 12px}
 .stats{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .stat{background:rgba(0,0,0,.28);border:1px solid var(--line);border-radius:10px;padding:10px}
 .stat b{display:block;font-size:20px;font-variant-numeric:tabular-nums}
@@ -223,6 +225,7 @@ h2{font-family:var(--display);font-weight:400;font-size:26px;margin:0;color:var(
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 (function(){
 'use strict';
@@ -1152,7 +1155,40 @@ function showEnd(){
   $('#btnWatch').hidden=G.over;$('#end').hidden=false;
 }
 
-// ---------------------------------------------------------------- multiplayer (Claude artifact room: presence carries lobby + host snapshots)
+// ---------------------------------------------------------------- peer-to-peer room (used outside claude.ai): host is the hub, same interface as the artifact room
+function peerRoom(role,code,onStatus){
+  const PRE='bronzedawn-v1-';let peer=null,me=null,mine={},hostConn=null,cur=[],open=false,fq=false;const conns=new Map(),others=new Map(),hs=[],chs=[];
+  const snap=()=>{const now=Date.now();const a=[{peer:me||'me',isMe:true,sameTab:true,kind:'viewer',guest:false,by:null,presence:mine,updatedAt:now}];for(const[k,v]of others)a.push({peer:k,isMe:false,sameTab:false,kind:'viewer',guest:false,by:null,presence:v,updatedAt:now});return a};
+  const fire=()=>{if(fq)return;fq=true;queueMicrotask(()=>{fq=false;cur=snap();hs.forEach(h=>h({peers:cur,joined:[],left:[],updated:[]}))})};
+  const setOpen=v=>{open=v;chs.forEach(h=>h(v))};
+  const send=(c,m)=>{try{if(c&&c.open)c.send(m)}catch(e){}};
+  const opts={debug:0,config:{iceServers:[{urls:'stun:stun.l.google.com:19302'},{urls:['turn:eu-0.turn.peerjs.com:3478','turn:us-0.turn.peerjs.com:3478'],username:'peerjs',credential:'peerjsp'}]}};
+  if(role==='host'){
+    peer=new Peer(PRE+code,opts);
+    peer.on('open',id=>{me=id;setOpen(true);onStatus('open');fire()});
+    peer.on('connection',c=>{
+      c.on('open',()=>{conns.set(c.peer,c);const all={};all[me]=mine;for(const[k,v]of others)all[k]=v;send(c,{t:'all',peers:all})});
+      c.on('data',d=>{if(!d||typeof d!=='object'||d.t!=='p'||!d.p||typeof d.p!=='object')return;others.set(c.peer,d.p);for(const[k,o]of conns)if(k!==c.peer)send(o,{t:'p',id:c.peer,p:d.p});fire()});
+      const bye=()=>{if(!conns.has(c.peer))return;conns.delete(c.peer);others.delete(c.peer);for(const o of conns.values())send(o,{t:'x',id:c.peer});fire()};
+      c.on('close',bye);c.on('error',bye)});
+  }else{
+    peer=new Peer(opts);
+    peer.on('open',id=>{me=id;hostConn=peer.connect(PRE+code,{serialization:'json',reliable:true});
+      hostConn.on('open',()=>{setOpen(true);onStatus('open');send(hostConn,{t:'p',p:mine});fire()});
+      hostConn.on('data',d=>{if(!d||typeof d!=='object')return;
+        if(d.t==='all'&&d.peers&&typeof d.peers==='object'){others.clear();for(const k in d.peers)if(k!==me)others.set(k,d.peers[k])}
+        else if(d.t==='p'&&d.id!==me&&d.p&&typeof d.p==='object')others.set(d.id,d.p);else if(d.t==='x')others.delete(d.id);fire()});
+      hostConn.on('close',()=>{others.clear();setOpen(false);onStatus('closed');fire()})});
+  }
+  peer.on('error',e=>onStatus('error',e&&e.type));
+  peer.on('disconnected',()=>{try{if(!peer.destroyed)peer.reconnect()}catch(_){}});
+  return{presence(p){mine=Object.assign({},mine);for(const k in p){if(p[k]===null)delete mine[k];else mine[k]=p[k]}
+      if(role==='host'){for(const c of conns.values())send(c,{t:'p',id:me,p:mine})}else send(hostConn,{t:'p',p:mine});fire();return Promise.resolve()},
+    onPeers(h){hs.push(h);fire();return()=>{}},peers:()=>cur,onConnection(h){chs.push(h);setTimeout(()=>h(open),0);return()=>{}},connected:()=>open,
+    id:()=>me,close(){try{peer.destroy()}catch(_){}}};
+}
+
+// ---------------------------------------------------------------- multiplayer (Claude artifact room, or peer-to-peer room codes: presence carries lobby + host snapshots)
 const Net=(function(){
   let room=null,myPeer=null,peers=[],status='idle',hosting=null,joined=null,started=false,opened=false;
   let pending=[],seq=0,lastSeq={},hostPeer=null,lastAppliedT=-1,hostMissingT=0,sendT=0,warned=false;
@@ -1170,19 +1206,38 @@ const Net=(function(){
     return{presence(p){mine=Object.assign({},mine);for(const k in p){if(p[k]===null)delete mine[k];else mine[k]=p[k]}bc.postMessage({peer:me,p:mine});Promise.resolve().then(fire);return Promise.resolve()},
       onPeers(h){hs.push(h);setTimeout(fire,0);return()=>{}},peers:()=>cur,onConnection(h){setTimeout(()=>h(true),0);return()=>{}},connected:()=>true};
   }
-  async function connect(){
-    if(room||status==='connecting')return;status='connecting';render();
-    try{if(window.claude&&typeof window.claude.use==='function')room=await window.claude.use('room')}catch(e){room=null}
-    if(!room&&location.hash==='#devroom'&&'BroadcastChannel' in window)room=devRoom();
-    if(!room){status='unavailable';render();return}
-    status='connected';
-    room.onConnection(c=>{status=c?'connected':'reconnecting';render()},()=>{status='unavailable';room=null;render()});
-    room.onPeers(ch=>{peers=ch.peers;const me=peers.find(p=>p.sameTab);if(me)myPeer=me.peer;onPeers()},()=>{});
+  let p2p=false,autoJoin=false,code='',pendingCode='',errMsg='';
+  function attach(r){room=r;
+    room.onConnection(c=>{if(!p2p){status=c?'connected':'reconnecting';render()}},()=>{status='unavailable';room=null;render()});
+    room.onPeers(ch=>{if(room!==r)return;peers=ch.peers;const me=peers.find(p=>p.sameTab);if(me)myPeer=me.peer;onPeers()},()=>{});
     pres({nick:nick||'Player'});
+  }
+  async function connect(){
+    if(room||status==='connecting'||status==='p2p'||status==='p2p-wait')return;status='connecting';render();
+    let r=null;
+    try{if(window.claude&&typeof window.claude.use==='function')r=await window.claude.use('room')}catch(e){r=null}
+    if(!r&&location.hash==='#devroom'&&'BroadcastChannel' in window)r=devRoom();
+    if(r){status='connected';attach(r);return}
+    if(window.Peer){p2p=true;status='p2p';render();return}
+    status='unavailable';render();
+  }
+  function newCode(){const A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<5;i++)s+=A[Math.floor(Math.random()*A.length)];return s}
+  function closeP2P(){if(p2p&&room&&room.close){try{room.close()}catch(_){}room=null;peers=[];status='p2p'}}
+  function p2pStart(role,c){
+    code=c;status='p2p-wait';render();
+    const r=peerRoom(role,c,(st,type)=>{
+      if(status!=='p2p-wait'&&room!==r){try{r.close()}catch(_){}return}
+      if(st==='open'){if(room===r)return;status='connected';attach(r);myPeer=r.id();if(role==='host'){hosting={id:rid(),mode:'ffa',seats:[{p:myPeer,n:nick||'Player'}],started:false};pres({lobby:hosting,join:null})}else autoJoin=true;render()}
+      else if(st==='error'){if(started&&room===r)return;try{r.close()}catch(_){}if(room===r)room=null;
+        if(role==='host'&&type==='unavailable-id'){p2pStart('host',newCode());return}
+        if(type==='disconnected'||type==='network'&&room)return;
+        status='p2p';hosting=null;joined=null;errMsg=type==='peer-unavailable'?'No room found with code '+c+'. Check the code, and make sure the host still has the room open.':'Could not connect. Check your internet and try again.';render()}
+      else if(st==='closed'&&!started){room=null;status='p2p';joined=null;errMsg='The room was closed.';render()}});
   }
   function nickOf(p){const n=p&&p.presence&&typeof p.presence.nick==='string'?p.presence.nick.slice(0,16):'';return n||'Player'}
   function lobbies(){return peers.filter(p=>!p.sameTab&&p.presence&&p.presence.lobby&&typeof p.presence.lobby==='object'&&!p.presence.lobby.started)}
   function onPeers(){
+    if(autoJoin&&!joined&&!hosting){const L=lobbies()[0];if(L){autoJoin=false;joined={host:L.peer,id:L.presence.lobby.id};pres({join:joined.id})}}
     if(hosting&&!started){
       let changed=false;const L=hosting;
       L.seats=L.seats.filter(s=>{if(s.ai||s.p===myPeer)return true;const p=peers.find(x=>x.peer===s.p);const keep=p&&p.presence&&p.presence.join===L.id;if(!keep)changed=true;return keep});
@@ -1205,10 +1260,16 @@ const Net=(function(){
     if($('#mp').hidden)return;
     const st=$('#mpStatus'),body=$('#mpBody');
     if(status==='unavailable'){st.textContent='Multiplayer works when this game is opened on claude.ai by people you have shared it with. Everyone needs to be signed in.';body.innerHTML='';return}
+    if(status==='p2p'){const prev=$('#codeIn');const keep=prev?prev.value:pendingCode;
+      st.textContent=errMsg||'Create a room and send your friends the code, or type a friend\'s code to join.';
+      body.innerHTML=`<button class="big" data-mp="p2phost">Create a room</button><div class="lbl">Join a friend's room</div><div class="row"><input id="codeIn" class="codein" maxlength="5" placeholder="CODE" autocomplete="off" autocapitalize="characters" aria-label="Room code"><button class="sbtn pri" data-mp="p2pjoin" style="height:44px">Join</button></div><p class="muted">Players connect directly to the host. If a friend can't connect, try another network (for example, phone data instead of school Wi-Fi).</p>`;
+      $('#codeIn').value=keep||'';return}
+    if(status==='p2p-wait'){st.textContent='Connecting to room '+code+'…';body.innerHTML='<button class="big alt" data-mp="p2pcancel">Cancel</button>';return}
     if(status!=='connected'){st.textContent='Connecting…';body.innerHTML='';return}
     const others=peers.filter(p=>!p.sameTab).length;
-    st.textContent=others?others+(others>1?' other people have':' other person has')+' this game open right now.':'Nobody else has this game open yet. Share the link with your friends and ask them to open it.';
+    st.textContent=p2p?(others?others+(others>1?' friends are':' friend is')+' in this room.':'Send your friends the room code or invite link.'):others?others+(others>1?' other people have':' other person has')+' this game open right now.':'Nobody else has this game open yet. Share the link with your friends and ask them to open it.';
     let h='';
+    if(p2p&&code)h+=`<div class="li"><span class="nm"><span class="sub">Room code</span><br><span class="code">${esc(code)}</span></span><button class="sbtn pri" data-mp="copy">Copy invite link</button></div>`;
     if(hosting){const L=hosting;
       h+=`<div class="lbl">Players (${L.seats.length}/4)</div><div class="list">`+L.seats.map((s,i)=>`<div class="li"><span class="dot" style="background:${TEAMC[i].m}"></span><span class="nm">${esc(s.ai?'Computer':s.n)}${s.p===myPeer?' <span class="sub">(you, host)</span>':''}${s.ai?` <span class="sub">${s.d}</span>`:''}</span>${s.p!==myPeer?`<button class="sbtn" data-mp="kick:${i}">Remove</button>`:''}</div>`).join('')+'</div>';
       h+=`<div class="row" style="flex-wrap:wrap"><button class="sbtn" data-mp="ai:easy" ${L.seats.length>=4?'disabled':''}>+ Easy computer</button><button class="sbtn" data-mp="ai:normal" ${L.seats.length>=4?'disabled':''}>+ Normal computer</button><button class="sbtn" data-mp="ai:hard" ${L.seats.length>=4?'disabled':''}>+ Hard computer</button></div>`;
@@ -1235,9 +1296,13 @@ const Net=(function(){
     else if(a==='ai'){if(hosting.seats.length<4){hosting.seats.push({ai:true,d:v});pres({lobby:hosting});render()}}
     else if(a==='kick'){hosting.seats.splice(+v,1);pres({lobby:hosting});render()}
     else if(a==='mode'){hosting.mode=v;pres({lobby:hosting});render()}
-    else if(a==='cancel'){hosting=null;pres({lobby:null});render()}
+    else if(a==='cancel'){hosting=null;pres({lobby:null});closeP2P();render()}
+    else if(a==='p2phost'){errMsg='';p2pStart('host',newCode())}
+    else if(a==='p2pjoin'){const c=($('#codeIn').value||'').toUpperCase().replace(/[^A-Z0-9]/g,'');if(c.length!==5){errMsg='Room codes have 5 letters and numbers.';render();return}errMsg='';pendingCode=c;p2pStart('join',c)}
+    else if(a==='p2pcancel'){closeP2P();render()}
+    else if(a==='copy'){const link=location.origin+location.pathname+'#join-'+code;const done=()=>toast('Invite link copied','good');const fail=()=>{$('#mpStatus').textContent='Send your friends this link: '+link};try{navigator.clipboard.writeText(link).then(done,fail)}catch(e){fail()}}
     else if(a==='join'){const p=peers.find(x=>x.peer===v);if(!p)return;joined={host:v,id:p.presence.lobby.id};pres({join:joined.id,lobby:null});render()}
-    else if(a==='leave'){joined=null;pres({join:null});render()}
+    else if(a==='leave'){joined=null;autoJoin=false;pres({join:null});closeP2P();render()}
     else if(a==='start')startHost();
   });
   function startHost(){
@@ -1300,8 +1365,8 @@ const Net=(function(){
   function hud(){const n=$('#net');if(!G||G.role==='solo'){n.hidden=true;return}n.hidden=false;
     if(G.role==='host'){const humans=G.slots.filter((s,i)=>i!==ME&&!s.ai&&s.p);const here=humans.filter(s=>peers.some(p=>p.peer===s.p)).length;n.textContent='Hosting · '+here+'/'+humans.length+' friends connected'}
     else{const lag=performance.now()-G.lastSnap;n.textContent=!G.lastSnap?'Waiting for host…':lag>2000?'Connection is slow…':'Playing as '+TEAMC[ME].n}}
-  function leaveAll(){if(room)pres({lobby:null,join:null,snap:null,cmds:null});hosting=null;joined=null;started=false;pending=[];hostPeer=null}
-  return{open(){opened=true;connect();render()},send,tick,hud,leaveAll};
+  function leaveAll(){if(room)pres({lobby:null,join:null,snap:null,cmds:null});hosting=null;joined=null;autoJoin=false;started=false;pending=[];hostPeer=null;closeP2P()}
+  return{open(){opened=true;connect();render()},invite(c){pendingCode=c;$('#menu').hidden=true;$('#mp').hidden=false;opened=true;connect();render()},send,tick,hud,leaveAll};
 })();
 
 // ---------------------------------------------------------------- boot
@@ -1311,6 +1376,7 @@ resize();
 newGame({seed:20261127,slots:soloSlots(),me:0,role:'solo'});G.paused=true;$('#menu').hidden=false;
 G.exp.fill(1);G.vis.fill(1);{const d=fogImg.data;for(let i=0;i<N;i++)d[i*4+3]=0;fogX.putImageData(fogImg,0,0);G.visDirty=true}cam.d=30;centerOn(WW*.5,WH*.56);
 requestAnimationFrame(loop);
+{const m=location.hash.match(/^#join-([A-Za-z0-9]{5})$/);if(m&&!(window.claude&&window.claude.use))Net.invite(m[1].toUpperCase())}
 window.__bd={g:()=>G,update,applyCmd,startSolo,proj:(x,y,h)=>{applyCam();return proj(x,y,h)},centerOn,cam};
 })();
 </script>
