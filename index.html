@@ -189,6 +189,7 @@ h2{font-family:var(--display);font-weight:400;font-size:26px;margin:0;color:var(
           <li>On a computer: <b>left-drag</b> to box-select, <b>right-click</b> to give orders, <b>WASD</b> or <b>middle-drag</b> to move the camera, <b>scroll</b> to zoom. <b>Shift</b> adds to a selection.</li>
         </ul>
       </details>
+      <p class="muted" style="font-size:11px">Version 3 · room codes</p>
     </div>
   </div>
 
@@ -1218,9 +1219,12 @@ const Net=(function(){
     try{if(window.claude&&typeof window.claude.use==='function')r=await window.claude.use('room')}catch(e){r=null}
     if(!r&&location.hash==='#devroom'&&'BroadcastChannel' in window)r=devRoom();
     if(r){status='connected';attach(r);return}
-    if(window.Peer){p2p=true;status='p2p';render();return}
-    status='unavailable';render();
+    if(!window.Peer)await loadPeer();
+    if(window.Peer){const sup=window.peerjs&&window.peerjs.util&&window.peerjs.util.supports;if(sup&&sup.data===false){status='nortc';render();return}p2p=true;status='p2p';render();return}
+    status='nopeer';render();
   }
+  function loadScript(src){return new Promise(res=>{const s=document.createElement('script');s.src=src;s.onload=()=>res(true);s.onerror=()=>res(false);document.head.appendChild(s);setTimeout(()=>res(false),8000)})}
+  async function loadPeer(){for(const u of['https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js']){if(window.Peer)return;await loadScript(u)}}
   function newCode(){const A='ABCDEFGHJKMNPQRSTUVWXYZ23456789';let s='';for(let i=0;i<5;i++)s+=A[Math.floor(Math.random()*A.length)];return s}
   function closeP2P(){if(p2p&&room&&room.close){try{room.close()}catch(_){}room=null;peers=[];status='p2p'}}
   function p2pStart(role,c){
@@ -1259,6 +1263,8 @@ const Net=(function(){
   function render(){
     if($('#mp').hidden)return;
     const st=$('#mpStatus'),body=$('#mpBody');
+    if(status==='nopeer'){st.textContent="Multiplayer couldn't load. Check your internet connection. If you use an ad blocker or content blocker, turn it off for this site, then try again.";body.innerHTML='<button class="big" data-mp="retry">Try again</button>';return}
+    if(status==='nortc'){st.textContent="This browser can't connect players. Open the link in Safari or Chrome, not inside WhatsApp, Instagram or Snapchat.";body.innerHTML='';return}
     if(status==='unavailable'){st.textContent='Multiplayer works when this game is opened on claude.ai by people you have shared it with. Everyone needs to be signed in.';body.innerHTML='';return}
     if(status==='p2p'){const prev=$('#codeIn');const keep=prev?prev.value:pendingCode;
       st.textContent=errMsg||'Create a room and send your friends the code, or type a friend\'s code to join.';
@@ -1297,6 +1303,7 @@ const Net=(function(){
     else if(a==='kick'){hosting.seats.splice(+v,1);pres({lobby:hosting});render()}
     else if(a==='mode'){hosting.mode=v;pres({lobby:hosting});render()}
     else if(a==='cancel'){hosting=null;pres({lobby:null});closeP2P();render()}
+    else if(a==='retry'){status='idle';errMsg='';connect()}
     else if(a==='p2phost'){errMsg='';p2pStart('host',newCode())}
     else if(a==='p2pjoin'){const c=($('#codeIn').value||'').toUpperCase().replace(/[^A-Z0-9]/g,'');if(c.length!==5){errMsg='Room codes have 5 letters and numbers.';render();return}errMsg='';pendingCode=c;p2pStart('join',c)}
     else if(a==='p2pcancel'){closeP2P();render()}
